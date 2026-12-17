@@ -207,20 +207,78 @@ insert_nftset() {
 		}' | nft -f -
 }
 
-gen_nftset() {
-	local nftset_name="${1}"; shift
-	local ip_type="${1}"; shift
-	#  0 - don't set default timeout
-	local timeout_argument_set="${1}"; shift
-	local gc_interval_time="1h"
+dns_nftsets_need_interval() {
+	[ "$ENABLED_DEFAULT_ACL" = "1" ] && [ "$DNS_SHUNT" = "chinadns-ng" ] && return 0
+	[ "$ENABLED_ACLS" = "1" ] && [ -n "$(first_type chinadns-ng)" ] || return 1
 
-	if ! nft list set $NFTABLE_NAME $nftset_name >/dev/null 2>&1; then
-		if [ "$timeout_argument_set" = "0" ]; then
-			nft "add set $NFTABLE_NAME $nftset_name { type $ip_type; flags interval; auto-merge; }"
-		else
-			nft "add set $NFTABLE_NAME $nftset_name { type $ip_type; flags interval, timeout; timeout $timeout_argument_set; gc-interval $gc_interval_time; }"
-		fi
+	local config section node global_node tcp_ports udp_ports
+	# Keep the interval format if we cannot read the ACL configuration.
+	config=$(uci -q show "$CONFIG") || return 0
+	global_node=$(get_cache_var "ACL_GLOBAL_node")
+	# Like acl_app(), only consider ACLs with their own DNS instance.
+	for section in $(printf '%s\n' "$config" | awk -F '[.=]' 'NF == 3 && $3 == "acl_rule" { print $2 }'); do
+		[ "$(config_n_get "$section" enabled)" = "1" ] || continue
+		[ "$(config_n_get "$section" dns_shunt)" = "chinadns-ng" ] || continue
+		[ "$(config_n_get "$section" use_global_config 0)" != "1" ] || continue
+		node=$(config_n_get "$section" node)
+		[ -n "$node" ] && [ "$node" != "default" ] && [ "$node" != "$global_node" ] || continue
+		case "$(config_get_type "$node")" in
+			nodes|socks) ;;
+			*) continue ;;
+		esac
+		tcp_ports=$(config_n_get "$section" tcp_no_redir_ports "$TCP_NO_REDIR_PORTS")
+		udp_ports=$(config_n_get "$section" udp_no_redir_ports "$UDP_NO_REDIR_PORTS")
+		has_1_65535 "$tcp_ports" && has_1_65535 "$udp_ports" && continue
+		return 0
+	done
+	return 1
+}
+
+# Set the action and flags in the calling gen_nftset() scope.
+dns_nftset_plan() {
+	local name="$1" existing has_interval=0
+	if existing=$(nft -t list set $NFTABLE_NAME "$name" 2>/dev/null); then
+		action=keep
+	else
+		action=create
 	fi
+	# Cache the DNS mode decision for the remaining sets.
+	if [ -z "${dns_nftset_flags:-}" ]; then
+		dns_nftset_flags="timeout"
+		dns_nftsets_need_interval && dns_nftset_flags="interval, timeout"
+	fi
+	flags="$dns_nftset_flags"
+	[ "$action" = "keep" ] || return 0
+	if printf '%s\n' "$existing" | grep -Eq '^[[:space:]]*flags[[:space:]]+([^,]+,[[:space:]]*)*interval([[:space:],]|$)'; then
+		has_interval=1
+	fi
+	case "$flags:$has_interval" in
+		interval,*:0|timeout:1) action=replace ;;
+	esac
+}
+
+gen_nftset() {
+	local name="$1" ip_type="$2" timeout="$3"
+	if [ "$timeout" = "0" ]; then
+		nft -t list set $NFTABLE_NAME "$name" >/dev/null 2>&1 ||
+			nft "add set $NFTABLE_NAME $name { type $ip_type; flags interval; auto-merge; }"
+		return $?
+	fi
+
+	local action flags
+	dns_nftset_plan "$name"
+	[ "$action" = "keep" ] && return 0
+	local definition="{ type $ip_type; flags $flags; timeout $timeout; gc-interval 1h; }"
+	case "$action" in
+		create) nft "add set $NFTABLE_NAME $name $definition" ;;
+		replace)
+			# Set flags cannot be changed in place. Replace the set atomically.
+			nft -f - <<-EOF
+			delete set $NFTABLE_NAME $name
+			create set $NFTABLE_NAME $name $definition
+			EOF
+			;;
+	esac
 }
 
 get_jump_nft() {
@@ -932,6 +990,21 @@ update_wan_sets() {
 	) 9>"${LOCK_PATH}/${CONFIG}_update_wan_sets.lock"
 }
 
+update_lan_sets() {
+	[ -z "$(command -v get_lan_devices)" ] && . "$UTILS_PATH"
+
+	[ "$(config_n_get @global_forwarding[0] lan_ip_direct 1)" = "1" ] || return 0
+
+	(
+		flock -x 9 || exit 1
+
+		local devices=$(get_lan_devices)
+		[ -n "$devices" ] || exit 0
+		get_lan_cidrs 4 $devices | insert_nftset "$NFTSET_LAN"
+		get_lan_cidrs 6 $devices | insert_nftset "$NFTSET_LAN6"
+	) 9>"${LOCK_PATH}/${CONFIG}_update_lan_sets.lock"
+}
+
 set_tproxy_sysctl() {
 	# Disable IPv4 rp_filter for TPROXY compatibility.
 	sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1
@@ -1082,19 +1155,7 @@ add_firewall_rule() {
 	get_local_ips ip4 | insert_nftset $NFTSET_LOCAL
 	get_local_ips ip6 | insert_nftset $NFTSET_LOCAL6
 
-	# 忽略特殊IP段
-	local lan_ifname lan_ip
-	lan_ifname=$(uci -q -p /tmp/state get network.lan.ifname)
-	[ "$(config_n_get @global_forwarding[0] lan_ip_direct 1)" = "1" ] && [ -n "$lan_ifname" ] && {
-		lan_ip=$(ip address show $lan_ifname | grep -w "inet" | awk '{print $2}')
-		lan_ip6=$(ip address show $lan_ifname | grep -w "inet6" | awk '{print $2}')
-		#echolog "本机IPv4网段互访直连：${lan_ip}"
-		#echolog "本机IPv6网段互访直连：${lan_ip6}"
-
-		[ -n "$lan_ip" ] && echo $lan_ip | insert_nftset $NFTSET_LAN
-		[ -n "$lan_ip6" ] && echo $lan_ip6 | insert_nftset $NFTSET_LAN6
-	}
-
+	update_lan_sets
 	update_wan_sets "log"
 
 	[ -n "$ISP_DNS" ] && {
@@ -1593,6 +1654,7 @@ gen_include() {
 
 		[ -z "\$(nft list chain $NFTABLE_NAME mangle_prerouting | grep PSW_DIVERT)" ] && nft -f ${nft_chain_file}
 
+		${MY_PATH} update_lan_sets
 		${MY_PATH} update_wan_sets
 	EOF
 	)
@@ -1644,6 +1706,9 @@ mwan3_stop)
 	;;
 update_wan_sets)
 	update_wan_sets "$@"
+	;;
+update_lan_sets)
+	update_lan_sets
 	;;
 stop)
 	stop
