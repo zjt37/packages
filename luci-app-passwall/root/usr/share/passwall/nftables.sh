@@ -378,6 +378,14 @@ load_acl() {
 				use_fakedns=${USE_FAKEDNS}
 			}
 
+			# 共享全局配置的 ACL 已继承防火墙的中国列表策略。
+			local shunt_geoip_exclude='^geoip:private'
+			if [ "$use_shunt_node" = "1" ] && [ "$use_gfw_list" = "1" ] && [ "$chn_list" = "0" ] &&
+				[ "$tcp_proxy_mode" = "disable" ] && [ "$udp_proxy_mode" = "disable" ]; then
+				chn_list=direct
+				shunt_geoip_exclude='^geoip:private|^geoip:cn[[:space:]]*$'
+			fi
+
 			_acl_list=${TMP_ACL_PATH}/${sid}/source_list
 
 			for i in $(cat $_acl_list); do
@@ -489,7 +497,7 @@ load_acl() {
 								config_n_get $shunt_id ip_list | sed 's/#.*//' | grep -E "$IPv4_REGEX" | insert_nftset $shunt_set_name_static
 								config_n_get $shunt_id ip_list | sed 's/#.*//' | grep -E "$IPv6_REGEX" | insert_nftset $shunt6_set_name_static
 								[ "$USE_GEOVIEW" = "1" ] && {
-									local geoip_code=$(config_n_get $shunt_id ip_list | tr -s "\r\n" "\n" | sed -e "/^$/d" | grep -E "^geoip:" | grep -v "^geoip:private" | sed -E 's/^geoip:(.*)/\1/' | sed ':a;N;$!ba;s/\n/,/g')
+									local geoip_code=$(config_n_get $shunt_id ip_list | tr -s "\r\n" "\n" | sed -e "/^$/d" | grep -E "^geoip:" | grep -Eiv "$shunt_geoip_exclude" | sed -E 's/^geoip:(.*)/\1/' | sed ':a;N;$!ba;s/\n/,/g')
 									[ -n "$geoip_code" ] && GEOIP_CODE="${GEOIP_CODE:+$GEOIP_CODE,}$geoip_code"
 								}
 							done
@@ -1019,6 +1027,11 @@ set_tproxy_sysctl() {
 }
 
 add_firewall_rule() {
+	local bypass_node=$(config_n_get @global_other[0] bypass_node 1)
+	# Keep ISP DNS exceptions separate from any cached node addresses.
+	if [ "$bypass_node" = "0" ]; then
+		local NFTSET_VPS=psw_isp_dns NFTSET_VPS6=psw_isp_dns6
+	fi
 	echolog "开始加载 nftables 防火墙规则..."
 	gen_nft_tables
 	add_script_mwan3
@@ -1078,6 +1091,14 @@ add_firewall_rule() {
 	[ -z "$(first_type $(config_n_get @global_app[0] geoview_file) geoview)" ] && USE_GEOVIEW=0
 
 	[ -n "$NODE" ] && [ "$(config_n_get $NODE protocol)" = "_shunt" ] && USE_SHUNT_NODE=1
+
+	# GFW 模式下先直连中国 IP，避免分流集合将国内流量送入核心。仅在防火墙内生效。
+	local shunt_geoip_exclude='^geoip:private'
+	if [ "$USE_SHUNT_NODE" = "1" ] && [ "$USE_GFW_LIST" = "1" ] && [ "$CHN_LIST" = "0" ] &&
+		[ "$TCP_PROXY_MODE" = "disable" ] && [ "$UDP_PROXY_MODE" = "disable" ]; then
+		local CHN_LIST=direct
+		shunt_geoip_exclude='^geoip:private|^geoip:cn[[:space:]]*$'
+	fi
 
 	for acl_section in $(uci show ${CONFIG} | grep "=acl_rule" | cut -d '.' -sf 2 | cut -d '=' -sf 1); do
 		[ "$(config_n_get $acl_section enabled)" != "1" ] && continue
@@ -1141,7 +1162,7 @@ add_firewall_rule() {
 			config_n_get $shunt_id ip_list | sed 's/#.*//' | grep -E "$IPv4_REGEX" | insert_nftset $NFTSET_SHUNT_STATIC
 			config_n_get $shunt_id ip_list | sed 's/#.*//' | grep -E "$IPv6_REGEX" | insert_nftset $NFTSET_SHUNT6_STATIC
 			[ "$USE_GEOVIEW" = "1" ] && {
-				local geoip_code=$(config_n_get $shunt_id ip_list | tr -s "\r\n" "\n" | sed -e "/^$/d" | grep -E "^geoip:" | grep -v "^geoip:private" | sed -E 's/^geoip:(.*)/\1/' | sed ':a;N;$!ba;s/\n/,/g')
+				local geoip_code=$(config_n_get $shunt_id ip_list | tr -s "\r\n" "\n" | sed -e "/^$/d" | grep -E "^geoip:" | grep -Eiv "$shunt_geoip_exclude" | sed -E 's/^geoip:(.*)/\1/' | sed ':a;N;$!ba;s/\n/,/g')
 				[ -n "$geoip_code" ] && GEOIP_CODE="${GEOIP_CODE:+$GEOIP_CODE,}$geoip_code"
 			}
 		done
@@ -1175,10 +1196,12 @@ add_firewall_rule() {
 	}
 
 	#  过滤所有节点IP
-	filter_vpsip > /dev/null 2>&1 &
-	filter_haproxy > /dev/null 2>&1 &
-	# Prevent some conditions
-	filter_vps_addr $(config_n_get $NODE address) $(config_n_get $NODE download_address) > /dev/null 2>&1 &
+	[ "$bypass_node" != "0" ] && {
+		filter_vpsip > /dev/null 2>&1 &
+		filter_haproxy > /dev/null 2>&1 &
+		# Prevent some conditions
+		filter_vps_addr $(config_n_get $NODE address) $(config_n_get $NODE download_address) > /dev/null 2>&1 &
+	}
 
 	accept_icmp=$(config_n_get @global_forwarding[0] accept_icmp 0)
 	accept_icmpv6=$(config_n_get @global_forwarding[0] accept_icmpv6 0)
@@ -1550,7 +1573,9 @@ add_firewall_rule() {
 		done
 	}
 
-	filter_direct_node_list > /dev/null 2>&1 &
+	if [ "$bypass_node" != "0" ]; then
+		filter_direct_node_list > /dev/null 2>&1 &
+	fi
 
 	nft "insert rule $NFTABLE_NAME mangle_output meta skgid $DIRECT_GID counter return comment \"PSW_DIRECT\""
 	nft "insert rule $NFTABLE_NAME nat_output meta skgid $DIRECT_GID counter return comment \"PSW_DIRECT\""
@@ -1572,7 +1597,7 @@ delete_nftables_batch() {
 	local sets="$NFTSET_LOCAL $NFTSET_LOCAL6"
 	sets="$sets $NFTSET_WAN $NFTSET_WAN6"
 	sets="$sets $NFTSET_LAN $NFTSET_LAN6"
-	sets="$sets $NFTSET_VPS $NFTSET_VPS6"
+	sets="$sets $NFTSET_VPS $NFTSET_VPS6 psw_isp_dns psw_isp_dns6"
 	#sets="$sets $NFTSET_SHUNT $NFTSET_SHUNT6"
 	sets="$sets $NFTSET_SHUNT_STATIC $NFTSET_SHUNT6_STATIC"
 	#sets="$sets $NFTSET_GFW $NFTSET_GFW6"
@@ -1696,7 +1721,8 @@ arg1=$1
 shift
 case $arg1 in
 filter_direct_node_list)
-	filter_direct_node_list
+	[ -z "$(command -v config_n_get)" ] && . "$UTILS_PATH"
+	[ "$(config_n_get @global_other[0] bypass_node 1)" = "0" ] || filter_direct_node_list
 	;;
 mwan3_start)
 	mwan3_start
